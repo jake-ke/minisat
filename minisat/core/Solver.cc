@@ -45,6 +45,8 @@ static IntOption     opt_restart_first     (_cat, "rfirst",      "The base resta
 static DoubleOption  opt_restart_inc       (_cat, "rinc",        "Restart interval increase factor", 2, DoubleRange(1, false, HUGE_VAL, false));
 static DoubleOption  opt_garbage_frac      (_cat, "gc-frac",     "The fraction of wasted memory allowed before a garbage collection is triggered",  0.20, DoubleRange(0, false, HUGE_VAL, false));
 static IntOption     opt_min_learnts_lim   (_cat, "min-learnts", "Minimum learnt clause limit",  0, IntRange(0, INT32_MAX));
+static IntOption     opt_max_confl          (_cat, "max-confl",   "Max conflicts harvested per propagation round (1 = stock MiniSat)", 1, IntRange(1, 32));
+static IntOption     opt_variant            (_cat, "variant",     "Multi-conflict variant: 0=stock 1=lbd-min 2=bumpall 3=multicommit 4=gmc1", 0, IntRange(0, 4));
 
 
 //=================================================================================================
@@ -79,10 +81,17 @@ Solver::Solver() :
   , learntsize_adjust_start_confl (100)
   , learntsize_adjust_inc         (1.5)
 
+    // Multi-conflict configuration:
+    //
+  , max_confl         (opt_max_confl)
+  , mc_variant        (opt_variant)
+
     // Statistics: (formerly in 'SolverStats')
     //
   , solves(0), starts(0), decisions(0), rnd_decisions(0), propagations(0), conflicts(0)
   , dec_vars(0), num_clauses(0), num_learnts(0), clauses_literals(0), learnts_literals(0), max_literals(0), tot_literals(0)
+  , multi_rounds(0), disagree_rounds(0), extras_committed(0), conflicts_collected(0)
+  , committed_clauses(0), committed_len_sum(0), committed_lbd_sum(0)
 
   , watches            (WatcherDeleted(ca))
   , order_heap         (VarOrderLt(activity))
@@ -95,6 +104,8 @@ Solver::Solver() :
   , progress_estimate  (0)
   , remove_satisfied   (true)
   , next_var           (0)
+
+  , lbd_counter        (0)
 
     // Resource constraints:
     //
@@ -293,7 +304,8 @@ Lit Solver::pickBranchLit()
 |        rest of literals. There may be others from the same level though.
 |  
 |________________________________________________________________________________________________@*/
-void Solver::analyze(CRef confl, vec<Lit>& out_learnt, int& out_btlevel)
+void Solver::analyze(CRef confl, vec<Lit>& out_learnt, int& out_btlevel,
+                     bool apply_var_bump, bool apply_cla_bump, vec<Var>* var_bumps, bool count_stats)
 {
     int pathC = 0;
     Lit p     = lit_Undef;
@@ -307,14 +319,15 @@ void Solver::analyze(CRef confl, vec<Lit>& out_learnt, int& out_btlevel)
         assert(confl != CRef_Undef); // (otherwise should be UIP)
         Clause& c = ca[confl];
 
-        if (c.learnt())
+        if (apply_cla_bump && c.learnt())
             claBumpActivity(c);
 
         for (int j = (p == lit_Undef) ? 0 : 1; j < c.size(); j++){
             Lit q = c[j];
 
             if (!seen[var(q)] && level(var(q)) > 0){
-                varBumpActivity(var(q));
+                if (apply_var_bump) varBumpActivity(var(q));
+                if (var_bumps)      var_bumps->push(var(q));
                 seen[var(q)] = 1;
                 if (level(var(q)) >= decisionLevel())
                     pathC++;
@@ -359,9 +372,9 @@ void Solver::analyze(CRef confl, vec<Lit>& out_learnt, int& out_btlevel)
     }else
         i = j = out_learnt.size();
 
-    max_literals += out_learnt.size();
+    if (count_stats) max_literals += out_learnt.size();
     out_learnt.shrink(i - j);
-    tot_literals += out_learnt.size();
+    if (count_stats) tot_literals += out_learnt.size();
 
     // Find correct backtrack level:
     //
@@ -564,6 +577,112 @@ CRef Solver::propagate()
 }
 
 
+// Literal-blocks-distance: number of distinct (non-zero) decision levels among the clause's
+// literals. Uses a monotone per-level stamp so no explicit clearing is required.
+int Solver::computeLBD(const vec<Lit>& c)
+{
+    if (lbd_stamp.size() < decisionLevel() + 1)
+        lbd_stamp.growTo(decisionLevel() + 1, 0);
+    lbd_counter++;
+    int lbd = 0;
+    for (int i = 0; i < c.size(); i++){
+        int l = level(var(c[i]));
+        if (l == 0) continue;
+        if (lbd_stamp[l] != lbd_counter){ lbd_stamp[l] = lbd_counter; lbd++; }
+    }
+    return lbd;
+}
+
+
+/*_________________________________________________________________________________________________
+|
+|  propagateMulti : (max_collect : int) (out : vec<CRef>&)  ->  [bool]
+|
+|  Description:
+|    Multi-conflict unit propagation. Behaves exactly like propagate() until the first conflict is
+|    found; that conflict is recorded (not returned) and propagation keeps draining the queue,
+|    harvesting any further clauses that are already falsified by the current assignment frontier,
+|    until 'out' holds 'max_collect' conflicts or the queue empties. Crucially, once a conflict has
+|    been seen no new literals are enqueued, so the trail is left exactly at the first-conflict
+|    point -- with max_collect == 1 this is bit-identical to stock propagate() (the harvested
+|    conflict is the same clause stock would have returned).
+|
+|  Post-conditions:
+|    * 'out' lists the harvested conflicting clauses (empty if none); returns true iff non-empty.
+|    * the propagation queue is empty (qhead == trail.size()).
+|________________________________________________________________________________________________@*/
+bool Solver::propagateMulti(int max_collect, vec<CRef>& out)
+{
+    out.clear();
+    int  num_props   = 0;
+    bool in_conflict = false;
+
+    while (qhead < trail.size()){
+        Lit            p   = trail[qhead++];     // 'p' is enqueued fact to propagate.
+        vec<Watcher>&  ws  = watches.lookup(p);
+        Watcher        *i, *j, *end;
+        num_props++;
+
+        for (i = j = (Watcher*)ws, end = i + ws.size();  i != end;){
+            // Try to avoid inspecting the clause:
+            Lit blocker = i->blocker;
+            if (value(blocker) == l_True){
+                *j++ = *i++; continue; }
+
+            // Make sure the false literal is data[1]:
+            CRef     cr        = i->cref;
+            Clause&  c         = ca[cr];
+            Lit      false_lit = ~p;
+            if (c[0] == false_lit)
+                c[0] = c[1], c[1] = false_lit;
+            assert(c[1] == false_lit);
+            i++;
+
+            // If 0th watch is true, then clause is already satisfied.
+            Lit     first = c[0];
+            Watcher w     = Watcher(cr, first);
+            if (first != blocker && value(first) == l_True){
+                *j++ = w; continue; }
+
+            // Look for new watch:
+            for (int k = 2; k < c.size(); k++)
+                if (value(c[k]) != l_False){
+                    c[1] = c[k]; c[k] = false_lit;
+                    watches[~c[1]].push(w);
+                    goto NextClause; }
+
+            // Did not find watch -- clause is unit under assignment:
+            *j++ = w;
+            if (value(first) == l_False){
+                // CONFLICT: record it (deduping defensively) and keep harvesting.
+                in_conflict = true;
+                bool dup = false;
+                for (int t = 0; t < out.size(); t++) if (out[t] == cr){ dup = true; break; }
+                if (!dup) out.push(cr);
+                if (out.size() >= max_collect){
+                    // Cap reached: stop just like stock propagate() does on its single conflict.
+                    qhead = trail.size();
+                    while (i < end) *j++ = *i++;
+                }
+            }else{
+                // Unit implication: enqueue only while no conflict has been seen yet. Once in a
+                // conflicting state we merely harvest already-implied conflicts, never search deeper.
+                if (!in_conflict)
+                    uncheckedEnqueue(first, cr);
+            }
+
+        NextClause:;
+        }
+        ws.shrink(i - j);
+        if (out.size() >= max_collect) break;
+    }
+    propagations += num_props;
+    simpDB_props -= num_props;
+
+    return out.size() > 0;
+}
+
+
 /*_________________________________________________________________________________________________
 |
 |  reduceDB : ()  ->  [void]
@@ -707,15 +826,72 @@ lbool Solver::search(int nof_conflicts)
     vec<Lit>    learnt_clause;
     starts++;
 
+    int k = max_confl;
+    if (k < 1)        k = 1;
+    if (k > MC_MAX_K) k = MC_MAX_K;
+
     for (;;){
-        CRef confl = propagate();
-        if (confl != CRef_Undef){
-            // CONFLICT
+        bool has_confl = propagateMulti(k, mc_confls);
+        if (has_confl){
+            // CONFLICT (a single round may have harvested several conflicting clauses)
             conflicts++; conflictC++;
             if (decisionLevel() == 0) return l_False;
 
+            int nc = mc_confls.size();
+            conflicts_collected += nc;
+            if (nc > 1) multi_rounds++;
+
+            // --- Side-effect-free analysis of every harvested conflict (trail still intact). ---
+            int min_bt = INT32_MAX, max_bt = -1;
+            for (int t = 0; t < nc; t++){
+                mc_learnt[t].clear();
+                mc_bumps[t].clear();
+                analyze(mc_confls[t], mc_learnt[t], mc_bt[t],
+                        /*apply_var_bump=*/false, /*apply_cla_bump=*/false,
+                        /*var_bumps=*/&mc_bumps[t], /*count_stats=*/false);
+                mc_lbd[t] = computeLBD(mc_learnt[t]);
+                if (mc_bt[t] < min_bt) min_bt = mc_bt[t];
+                if (mc_bt[t] > max_bt) max_bt = mc_bt[t];
+            }
+            bool disagree = (max_bt > min_bt);
+            if (disagree) disagree_rounds++;
+
+            // --- Select the winner: the clause stock MiniSat would commit (min backtrack level,
+            //     tiebreak shortest), except V1 which selects by minimum LBD. ---
+            int win = 0;
+            for (int t = 1; t < nc; t++){
+                bool better;
+                if (mc_variant == MC_LBDMIN)
+                    better = (mc_lbd[t] <  mc_lbd[win]) ||
+                             (mc_lbd[t] == mc_lbd[win] && mc_learnt[t].size() < mc_learnt[win].size());
+                else
+                    better = (mc_bt[t]  <  mc_bt[win]) ||
+                             (mc_bt[t]  == mc_bt[win]  && mc_learnt[t].size() < mc_learnt[win].size());
+                if (better) win = t;
+            }
+
+            // --- Variable bump policy. V2 (bumpall) applies the deduped union of the variable
+            //     bumps from ALL analyses; every other variant bumps from the winner only. ---
+            if (mc_variant == MC_BUMPALL){
+                mc_union_bumps.clear();
+                for (int t = 0; t < nc; t++)
+                    for (int u = 0; u < mc_bumps[t].size(); u++){
+                        Var v = mc_bumps[t][u];
+                        if (!seen[v]){ seen[v] = 1; mc_union_bumps.push(v); }
+                    }
+                for (int u = 0; u < mc_union_bumps.size(); u++){
+                    varBumpActivity(mc_union_bumps[u]);
+                    seen[mc_union_bumps[u]] = 0;
+                }
+            }
+
+            // --- Commit the winner exactly as stock would. Re-analyzing (trail still intact) applies
+            //     its bumps in stock order and accumulates literal stats. For bumpall the variable
+            //     bumps already came from the union, so only clause-activity bumps are applied here. ---
             learnt_clause.clear();
-            analyze(confl, learnt_clause, backtrack_level);
+            analyze(mc_confls[win], learnt_clause, backtrack_level,
+                    /*apply_var_bump=*/(mc_variant != MC_BUMPALL), /*apply_cla_bump=*/true,
+                    /*var_bumps=*/NULL, /*count_stats=*/true);
             cancelUntil(backtrack_level);
 
             if (learnt_clause.size() == 1){
@@ -727,6 +903,39 @@ lbool Solver::search(int nof_conflicts)
                 claBumpActivity(ca[cr]);
                 uncheckedEnqueue(learnt_clause[0], cr);
             }
+            committed_clauses++; committed_len_sum += learnt_clause.size(); committed_lbd_sum += mc_lbd[win];
+
+            // --- Extra learnt clauses added to the DB (no enqueue; not asserting at the backjump
+            //     level). V3 adds every non-winner; V4 (gmc1) adds one lowest-LBD non-winner only on
+            //     backtrack-level disagreement. Units are skipped. ---
+            if (mc_variant == MC_MULTICOMMIT){
+                for (int t = 0; t < nc; t++){
+                    if (t == win || mc_learnt[t].size() < 2) continue;
+                    CRef cr = ca.alloc(mc_learnt[t], true);
+                    learnts.push(cr);
+                    attachClause(cr);
+                    claBumpActivity(ca[cr]);
+                    extras_committed++; committed_clauses++;
+                    committed_len_sum += mc_learnt[t].size(); committed_lbd_sum += mc_lbd[t];
+                }
+            }else if (mc_variant == MC_GMC1 && disagree){
+                int best = -1;
+                for (int t = 0; t < nc; t++){
+                    if (t == win || mc_learnt[t].size() < 2) continue;
+                    if (best < 0 ||
+                        mc_lbd[t] <  mc_lbd[best] ||
+                        (mc_lbd[t] == mc_lbd[best] && mc_learnt[t].size() < mc_learnt[best].size()))
+                        best = t;
+                }
+                if (best >= 0){
+                    CRef cr = ca.alloc(mc_learnt[best], true);
+                    learnts.push(cr);
+                    attachClause(cr);
+                    claBumpActivity(ca[cr]);
+                    extras_committed++; committed_clauses++;
+                    committed_len_sum += mc_learnt[best].size(); committed_lbd_sum += mc_lbd[best];
+                }
+            }
 
             varDecayActivity();
             claDecayActivity();
@@ -737,9 +946,9 @@ lbool Solver::search(int nof_conflicts)
                 max_learnts             *= learntsize_inc;
 
                 if (verbosity >= 1)
-                    printf("| %9d | %7d %8d %8d | %8d %8d %6.0f | %6.3f %% |\n", 
-                           (int)conflicts, 
-                           (int)dec_vars - (trail_lim.size() == 0 ? trail.size() : trail_lim[0]), nClauses(), (int)clauses_literals, 
+                    printf("| %9d | %7d %8d %8d | %8d %8d %6.0f | %6.3f %% |\n",
+                           (int)conflicts,
+                           (int)dec_vars - (trail_lim.size() == 0 ? trail.size() : trail_lim[0]), nClauses(), (int)clauses_literals,
                            (int)max_learnts, nLearnts(), (double)learnts_literals/nLearnts(), progressEstimate()*100);
             }
 
@@ -997,6 +1206,14 @@ void Solver::printStats() const
     printf("decisions             : %-12" PRIu64 "   (%4.2f %% random) (%.0f /sec)\n", decisions, (float)rnd_decisions*100 / (float)decisions, decisions   /cpu_time);
     printf("propagations          : %-12" PRIu64 "   (%.0f /sec)\n", propagations, propagations/cpu_time);
     printf("conflict literals     : %-12" PRIu64 "   (%4.2f %% deleted)\n", tot_literals, (max_literals - tot_literals)*100 / (double)max_literals);
+    printf("max-confl / variant   : %d / %d\n", max_confl, mc_variant);
+    printf("conflicts collected   : %-12" PRIu64 "   (%.3f /round)\n", conflicts_collected, conflicts ? (double)conflicts_collected/conflicts : 0.0);
+    printf("multi-confl rounds    : %-12" PRIu64 "   (%.2f %% of rounds)\n", multi_rounds, conflicts ? multi_rounds*100.0/conflicts : 0.0);
+    printf("bt-disagree rounds    : %-12" PRIu64 "   (%.2f %% of rounds)\n", disagree_rounds, conflicts ? disagree_rounds*100.0/conflicts : 0.0);
+    printf("extra clauses added   : %-12" PRIu64 "\n", extras_committed);
+    printf("avg learnt len / lbd  : %.2f / %.2f\n",
+           committed_clauses ? (double)committed_len_sum/committed_clauses : 0.0,
+           committed_clauses ? (double)committed_lbd_sum/committed_clauses : 0.0);
     if (mem_used != 0) printf("Memory used           : %.2f MB\n", mem_used);
     printf("CPU time              : %g s\n", cpu_time);
 }

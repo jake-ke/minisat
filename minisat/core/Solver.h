@@ -146,10 +146,26 @@ public:
     int       learntsize_adjust_start_confl;
     double    learntsize_adjust_inc;
 
+    // Multi-conflict learning configuration (settable via options):
+    //   max_confl  : max conflicts to harvest per propagation round (1 == stock MiniSat).
+    //   mc_variant : 0=stock, 1=lbd-min select, 2=bumpall, 3=multicommit, 4=gmc1.
+    int       max_confl;
+    int       mc_variant;
+    enum { MC_STOCK = 0, MC_LBDMIN = 1, MC_BUMPALL = 2, MC_MULTICOMMIT = 3, MC_GMC1 = 4 };
+
     // Statistics: (read-only member variable)
     //
     uint64_t solves, starts, decisions, rnd_decisions, propagations, conflicts;
     uint64_t dec_vars, num_clauses, num_learnts, clauses_literals, learnts_literals, max_literals, tot_literals;
+
+    // Multi-conflict statistics:
+    //   multi_rounds      : conflict rounds where >1 conflict was harvested.
+    //   disagree_rounds   : rounds where the harvested conflicts disagreed on backtrack level.
+    //   extras_committed  : extra learnt clauses added to the DB beyond the winner (V3/V4).
+    //   conflicts_collected: total conflicts harvested across all rounds (>= conflicts).
+    //   committed_len/lbd  : sums over committed learnt clauses (winner + extras) for averages.
+    uint64_t multi_rounds, disagree_rounds, extras_committed, conflicts_collected;
+    uint64_t committed_clauses, committed_len_sum, committed_lbd_sum;
 
 protected:
 
@@ -226,6 +242,17 @@ protected:
     vec<Lit>            analyze_toclear;
     vec<Lit>            add_tmp;
 
+    // Multi-conflict temporaries (reused each conflict round):
+    static const int    MC_MAX_K = 32;          // hard cap on conflicts harvested per round
+    vec<CRef>           mc_confls;               // conflict clauses harvested this round
+    vec<Lit>            mc_learnt[MC_MAX_K];      // learnt clause produced from each conflict
+    vec<Var>            mc_bumps [MC_MAX_K];      // would-be variable bumps from each analysis
+    int                 mc_bt    [MC_MAX_K];      // backtrack level of each learnt clause
+    int                 mc_lbd   [MC_MAX_K];      // LBD of each learnt clause
+    vec<Var>            mc_union_bumps;          // deduped union of bumps (V2 bumpall)
+    vec<uint32_t>       lbd_stamp;               // per-level stamp for computeLBD
+    uint32_t            lbd_counter;             // monotone stamp generation for computeLBD
+
     double              max_learnts;
     double              learntsize_adjust_confl;
     int                 learntsize_adjust_cnt;
@@ -244,8 +271,17 @@ protected:
     void     uncheckedEnqueue (Lit p, CRef from = CRef_Undef);                         // Enqueue a literal. Assumes value of literal is undefined.
     bool     enqueue          (Lit p, CRef from = CRef_Undef);                         // Test if fact 'p' contradicts current state, enqueue otherwise.
     CRef     propagate        ();                                                      // Perform unit propagation. Returns possibly conflicting clause.
+    bool     propagateMulti   (int max_collect, vec<CRef>& out);                       // Multi-conflict propagation: harvest up to 'max_collect' conflicts.
     void     cancelUntil      (int level);                                             // Backtrack until a certain level.
-    void     analyze          (CRef confl, vec<Lit>& out_learnt, int& out_btlevel);    // (bt = backtrack)
+    // Conflict analysis. With default flags this is bit-identical to stock MiniSat.
+    //   apply_var_bump : call varBumpActivity() inline (stock behaviour).
+    //   apply_cla_bump : call claBumpActivity() inline for learnt reasons (stock behaviour).
+    //   var_bumps      : if non-NULL, append every would-be-bumped Var in stock bump order.
+    //   count_stats    : if true, accumulate max_literals/tot_literals (do once per committed clause).
+    void     analyze          (CRef confl, vec<Lit>& out_learnt, int& out_btlevel,
+                               bool apply_var_bump = true, bool apply_cla_bump = true,
+                               vec<Var>* var_bumps = NULL, bool count_stats = true);   // (bt = backtrack)
+    int      computeLBD       (const vec<Lit>& c);                                     // Literal-blocks-distance: # distinct decision levels.
     void     analyzeFinal     (Lit p, LSet& out_conflict);                             // COULD THIS BE IMPLEMENTED BY THE ORDINARIY "analyze" BY SOME REASONABLE GENERALIZATION?
     bool     litRedundant     (Lit p);                                                 // (helper method for 'analyze()')
     lbool    search           (int nof_conflicts);                                     // Search for a given number of conflicts.
