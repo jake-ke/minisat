@@ -583,7 +583,10 @@ int Solver::computeLBD(const vec<Lit>& c)
 {
     if (lbd_stamp.size() < decisionLevel() + 1)
         lbd_stamp.growTo(decisionLevel() + 1, 0);
-    lbd_counter++;
+    if (++lbd_counter == 0){                       // generation wrapped: reset stamps, restart at 1
+        for (int i = 0; i < lbd_stamp.size(); i++) lbd_stamp[i] = 0;
+        lbd_counter = 1;
+    }
     int lbd = 0;
     for (int i = 0; i < c.size(); i++){
         int l = level(var(c[i]));
